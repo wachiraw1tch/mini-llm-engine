@@ -1,0 +1,6 @@
+.venv/
+weights/
+build/
+__pycache__/
+*.bin
+*npz
