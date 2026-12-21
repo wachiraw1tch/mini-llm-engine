@@ -157,5 +157,11 @@ int main() {
     }
     std::cout << "\n";
 
+    apply_rope(q_out.data(), header.num_attention_heads, head_dim, 3, header.rope_theta);
+    std::cout << "C++ q_rope[:5]: ";
+    for (int i = 0; i < 5; ++i) {
+    std::cout << q_out[i] << " ";
+    }
+    std::cout << "\n";
 }
 
