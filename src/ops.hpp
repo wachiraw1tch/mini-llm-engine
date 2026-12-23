@@ -104,7 +104,7 @@ inline void apply_rope(
             float x0 = head[i];
             float x1 = head[i + half];
             head[i] = x0 * c - x1 * s;
-            head[i + half] = x1 * c - x0 * s;
+            head[i + half] = x1 * c + x0 * s;
         }
     }
 }
