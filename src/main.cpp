@@ -4,6 +4,11 @@
 #include<iostream>
 #include<vector>
 #include "ops.hpp"
+#include<algorithm>
+#include<chrono>
+#include<random>
+#include<sstream>
+#include<string>
 
 // ===== step 1.1 =====
 
@@ -190,61 +195,140 @@ void forward(
     linear(s.logits.data(), s.x.data(), w.embed_tokens,nullptr, V, H); 
 }
 
+int sample_argmax(const float* logits, std::size_t vocab_size) {
+    int best = 0;
+    float best_val = logits[0];
+    for (std::size_t i = 1; i < vocab_size; ++i) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
 
-int main() {
-    //เช็กขนาดตอนคอมไพล์
-    static_assert(sizeof(ModelHeader) == 40, "Header must be 40 bytes!"); //ตัวตรวจเช็ก ตั้งแต่ตอนคอมไพล์ (ก่อนโปรแกรมจะรันด้วยซ้ำ) ว่าขนาดของ ModelHeader เท่ากับ 40 bytes จริงไหม
+int sample_top_p(
+    std::vector<float>& logits,
+    float temperature,
+    float top_p,
+    std::mt19937& rng
+) {
+    if (temperature <= 0.0f) {
+        return sample_argmax(logits.data(), logits.size());
+    }
 
-    //เปิดไฟล์ Binary
-    std::ifstream  file("weights/tiny_qwen_fp32.bin", std::ios::binary);
-    if (!file){                     //เช็กว่าเปิดไฟล์สำเร็จไหม
-        std::cout << "ERROR: cannot open file\n";
+    // 1. หารด้วย temperature แล้วทำ softmax
+    for (float& v : logits) v /= temperature;
+    softmax(logits.data(), logits.size());
+
+    // 2. เรียง (prob, token_id) จากมากไปน้อย
+    std::vector<std::pair<float, int>> probs;
+    probs.reserve(logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        if (logits[i] > 1e-6f) { // ตัดหางเล็ก ๆ ทิ้งช่วยให้ sort เร็วขึ้นมาก
+            probs.emplace_back(logits[i], static_cast<int>(i));
+        }
+    }
+    std::sort(probs.begin(), probs.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    // 3. ตัดเฉพาะกลุ่มบนที่ผลรวมความน่าจะเป็นแตะ top_p
+    float cum_prob = 0.0f;
+    std::size_t cutoff = probs.size();
+    for (std::size_t i = 0; i < probs.size(); ++i) {
+        cum_prob += probs[i].first;
+        if (cum_prob >= top_p) {
+            cutoff = i + 1;
+            break;
+        }
+    }
+
+    // 4. สุ่มเลือก 1 token ตามน้ำหนักความน่าจะเป็น
+    std::uniform_real_distribution<float> dist(0.0f, cum_prob);
+    float r = dist(rng);
+    float acc = 0.0f;
+    for (std::size_t i = 0; i < cutoff; ++i) {
+        acc += probs[i].first;
+        if (r <= acc) return probs[i].second;
+    }
+    return probs[cutoff - 1].second;
+}
+
+
+
+int main(int argc, char** argv) {
+    // 1. อ่าน CLI arguments
+    std::string model_path = "weights/qwen2.5-0.5b-fp32.bin";
+    std::string tokens_str = "785,6722,315,9625,374"; // "The capital of France is"
+    std::size_t max_new_tokens = 20;
+    float temperature = 0.0f;
+    float top_p = 0.9f;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (arg == "--tokens" && i + 1 < argc) tokens_str = argv[++i];
+        else if (arg == "--steps" && i + 1 < argc) max_new_tokens = std::stoul(argv[++i]);
+        else if (arg == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
+        else if (arg == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
+    }
+
+    // แปลง "785,6722,315,9625,374" -> vector<int>
+    std::vector<int> prompt_tokens;
+    {
+        std::stringstream ss(tokens_str);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) prompt_tokens.push_back(std::stoi(item));
+        }
+    }
+    if (prompt_tokens.empty()) {
+        std::cerr << "ERROR: empty prompt tokens\n";
         return 1;
     }
 
-    //เทไบต์ดิบ 40 bytes จากไฟล์เข้า struct
+    static_assert(sizeof(ModelHeader) == 40, "Header must be 40 bytes!");
+
+    // 2. เปิดไฟล์ Binary ตาม model_path
+    auto t_load_start = std::chrono::steady_clock::now();
+    std::ifstream file(model_path, std::ios::binary);
+    if (!file) {
+        std::cerr << "ERROR: cannot open file: " << model_path << "\n";
+        return 1;
+    }
+
     ModelHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(ModelHeader));
-    if(!file){
-        std::cout << "ERROR: failed to read header\n";
+    if (!file) {
+        std::cerr << "ERROR: failed to read header\n";
+        return 1;
+    }
+    if (std::memcmp(header.magic, "QWEN", 4) != 0) {
+        std::cerr << "ERROR: invalid file format\n";
         return 1;
     }
 
-    //ตรวจ Magic Bytes และพิมพ์ค่าเช็ก
-    if (memcmp(header.magic, "QWEN", 4) != 0) { //ปรียบเทียบไบต์ดิบ 4 ตัวแรกว่าตรงกับตัวอักษร "QWEN" หรือไม่
-        std::cout << "Invalid file format\n";
-        return 1;
-    }
-
-    // std::cout << "version=" << header.version
-    //       << " hidden=" << header.hidden_size
-    //       << " layers=" << header.num_hidden_layers
-    //       << " heads=" << header.num_attention_heads
-    //       << " kv_heads=" << header.num_key_value_heads
-    //       << " inter=" << header.intermediate_size
-    //       << " vocab=" << header.vocab_size
-    //       << " rope_theta=" << header.rope_theta
-    //       << " eps=" << header.rms_norm_eps << "\n";
-
-    //อ่านข้อมูล Weight ที่เหลือทั้งหมดเข้า buffer
-    // หาขนาดไฟล์ทั้งหมด
+    // 3. อ่าน Weight ทั้งหมดเข้า buffer
     file.seekg(0, std::ios::end);
     std::size_t file_size = static_cast<std::size_t>(file.tellg());
     std::size_t weight_bytes = file_size - sizeof(ModelHeader);
     std::size_t num_floats = weight_bytes / sizeof(float);
 
-    // ย้อนกลับไปตำแหน่งที่ 40 (หลัง Header) แล้วอ่านรวดเดียว
     file.seekg(sizeof(ModelHeader), std::ios::beg);
     ModelWeights weights{};
     weights.buffer.resize(num_floats);
-    file.read(reinterpret_cast<char*>(weights.buffer.data()), weight_bytes);
+    file.read(reinterpret_cast<char*>(weights.buffer.data()), static_cast<std::streamsize>(weight_bytes));
+    if (!file) {
+        std::cerr << "ERROR: failed to read weights\n";
+        return 1;
+    }
 
-    //เลื่อน Pointer ผูกเข้าแต่ละตัวแปร
-    int32_t H = header.hidden_size;
-    int32_t head_dim = H / header.num_attention_heads;
-    int32_t kv_dim = header.num_key_value_heads * head_dim;
-    int32_t I = header.intermediate_size;
-    int32_t V = header.vocab_size;
+    // 4. ผูก Pointer ให้ทุกชั้น (ใช้ std::size_t กันเลขล้น)
+    std::size_t H = static_cast<std::size_t>(header.hidden_size);
+    std::size_t head_dim = H / static_cast<std::size_t>(header.num_attention_heads);
+    std::size_t kv_dim = static_cast<std::size_t>(header.num_key_value_heads) * head_dim;
+    std::size_t I = static_cast<std::size_t>(header.intermediate_size);
+    std::size_t V = static_cast<std::size_t>(header.vocab_size);
 
     const float* ptr = weights.buffer.data();
     auto next = [&](std::size_t count) -> const float* {
@@ -253,74 +337,78 @@ int main() {
         return p;
     };
 
-    //เรียก next(...) ผูก Pointer ให้ครบทุกก้อนตามลำดับในไฟล์
     weights.embed_tokens = next(V * H);
-
     weights.layers.resize(header.num_hidden_layers);
-    for(int i = 0; i < header.num_hidden_layers; ++i){
+    for (int i = 0; i < header.num_hidden_layers; ++i) {
         auto& layer = weights.layers[i];
-        layer.input_layernorm = next(H);
-        layer.q_weight        = next(H * H);
-        layer.q_bias          = next(H);
-        layer.k_weight        = next(kv_dim * H) ; 
-        layer.k_bias          = next(kv_dim);
-        layer.v_weight        = next(kv_dim * H);
-        layer.v_bias          = next(kv_dim);
-        layer.o_weight        = next(H * H); 
+        layer.input_layernorm          = next(H);
+        layer.q_weight                 = next(H * H);
+        layer.q_bias                   = next(H);
+        layer.k_weight                 = next(kv_dim * H);
+        layer.k_bias                   = next(kv_dim);
+        layer.v_weight                 = next(kv_dim * H);
+        layer.v_bias                   = next(kv_dim);
+        layer.o_weight                 = next(H * H);
         layer.post_attention_layernorm = next(H);
-        layer.gate_weight     = next(I * H);
-        layer.up_weight       = next(I * H); 
-        layer.down_weight     = next(H * I);
+        layer.gate_weight              = next(I * H);
+        layer.up_weight                = next(I * H);
+        layer.down_weight              = next(H * I);
     }
-
     weights.final_norm = next(H);
 
-    //เช็กว่า Pointer เดินมาชนท้าย buffer พอดีเป๊ะ (90,688 ตัว)
     std::size_t used = static_cast<std::size_t>(ptr - weights.buffer.data());
     if (used != num_floats) {
-    std::cout << "ERROR: weight size mismatch! used=" << used
-              << " expected=" << num_floats << "\n";
-    return 1;
+        std::cerr << "ERROR: weight size mismatch! used=" << used
+                  << " expected=" << num_floats << "\n";
+        return 1;
     }
 
-    //พิมพ์ค่า 5 ตัวแรกของ emb7 ออกมาเทียบกับ PyTorch
-    const float* emb7 = weights.embed_tokens + 7 * H;
-    std::cout << "C++ embed[7][:5]: ";
-    for (int i = 0; i < 5; ++i) {
-    std::cout << emb7[i] << " ";
+    auto t_load_end = std::chrono::steady_clock::now();
+    double load_ms = std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
+    std::cerr << "[Engine] Loaded " << model_path << " (" << load_ms << " ms)\n";
+
+    // 5. จอง RunState และรัน Prefill + Decode
+    std::size_t max_seq_len = prompt_tokens.size() + max_new_tokens + 8;
+    RunState state(header, max_seq_len);
+    std::mt19937 rng(42);
+
+    constexpr int EOS_IM_END = 151645;     // <|im_end|>
+    constexpr int EOS_ENDOFTEXT = 151643;  // <|endoftext|>
+
+    // Prefill: ป้อน Prompt ทีละ token เข้า KV Cache
+    auto t_prefill_start = std::chrono::steady_clock::now();
+    for (std::size_t pos = 0; pos < prompt_tokens.size(); ++pos) {
+        forward(header, weights, state, prompt_tokens[pos], pos);
+    }
+    auto t_prefill_end = std::chrono::steady_clock::now();
+    double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+
+    // Decode: สร้างคำตอบทีละ token
+    auto t_decode_start = std::chrono::steady_clock::now();
+    int next_token = sample_top_p(state.logits, temperature, top_p, rng);
+    std::size_t generated = 0;
+
+    for (std::size_t step = 0; step < max_new_tokens; ++step) {
+        if (next_token == EOS_IM_END || next_token == EOS_ENDOFTEXT) break;
+
+        std::cout << next_token << " " << std::flush;
+        ++generated;
+
+        if (step + 1 == max_new_tokens) break;
+        std::size_t pos = prompt_tokens.size() + step;
+        forward(header, weights, state, next_token, pos);
+        next_token = sample_top_p(state.logits, temperature, top_p, rng);
     }
     std::cout << "\n";
-    
-    std::vector<float> norm_out(H);
-    std::vector<float> q_out(H);
 
-    rmsnorm(norm_out.data(), emb7, weights.layers[0].input_layernorm, H, header.rms_norm_eps);
-    linear(q_out.data(), norm_out.data(), weights.layers[0].q_weight, weights.layers[0].q_bias, H, H);
+    auto t_decode_end = std::chrono::steady_clock::now();
+    double decode_sec = std::chrono::duration<double>(t_decode_end - t_decode_start).count();
 
-    std::cout << "C++ q[:5]: ";
-    for (int i = 0; i < 5; ++i) {
-    std::cout << q_out[i] << " ";
-    }
-    std::cout << "\n";
+    std::cerr << "[Stats] Prompt: " << prompt_tokens.size() << " tokens (" << prefill_ms << " ms)"
+              << " | Generated: " << generated << " tokens"
+              << " | Speed: " << (decode_sec > 0.0 ? generated / decode_sec : 0.0) << " tok/s\n";
 
-    apply_rope(q_out.data(), header.num_attention_heads, head_dim, 3, header.rope_theta);
-    std::cout << "C++ q_rope[:5]: ";
-    for (int i = 0; i < 5; ++i) {
-    std::cout << q_out[i] << " ";
-    }
-    std::cout << "\n";
-
-    RunState state(header, 64);
-    std::vector<int> tokens = {1, 15, 42, 7};
-    for (std::size_t pos = 0; pos < tokens.size(); ++pos) {
-        forward(header, weights, state, tokens[pos], pos);
-    }
-
-    std::cout << "C++ logits[:5]: ";
-    for (int i = 0; i < 5; ++i) {
-        std::cout << state.logits[i] << " ";
-    }
-    std::cout << "\n";
-
+    return 0;
 }
+
 

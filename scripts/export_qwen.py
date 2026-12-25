@@ -1,32 +1,39 @@
-from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+import argparse
 import torch
 import struct
 import os
 
-torch.manual_seed(42)
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=str, default="tiny", help="'tiny' or HuggingFace model ID")
+parser.add_argument("--out", type=str, default="weights/tiny_qwen_fp32.bin")
+args = parser.parse_args()
 
-#สร้างโมเดล Tiny-Qwen จำลอง
-cfg = Qwen2Config(   #กำหนดขนาดทุกมิติของโมเดลจิ๋ว
-    hidden_size=64,  #เวกเตอร์ขนาด 64
-    num_hidden_layers=2, #มี 2 ชั้น
-    num_attention_heads=4, #มี Query 4 หัว
-    num_key_value_heads=2, #แชร์ Key/Value 2 หัว
-    intermediate_size=128, #ชั้น MLP ขยายเป็น 128
-    vocab_size=256, #คลังคำศัพท์ 256 คำ
-    tie_word_embeddings=True
-)
-#สั่งสร้างตัวโมเดลจริงขึ้นใน RAM ตามพิมพ์เขียว cfg 
-# โดย PyTorch จะสุ่มค่า Weight เริ่มต้นยัดใส่ทุกชั้นให้โดยอัตโนมัติ
-model = Qwen2ForCausalLM(cfg) 
+# 1. สร้างโมเดลจิ๋ว หรือโหลดโมเดลจริงจาก HuggingFace
+if args.model == "tiny":
+    torch.manual_seed(42)
+    cfg = Qwen2Config(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        vocab_size=256,
+        tie_word_embeddings=True,
+    )
+    model = Qwen2ForCausalLM(cfg)
+else:
+    print(f"Loading {args.model}...")
+    model = AutoModelForCausalLM.from_pretrained(args.model)
+    cfg = model.config
+    assert cfg.tie_word_embeddings, "Engine ปัจจุบันรองรับเฉพาะ tie_word_embeddings=True"
 
+model.eval()
 
-#ดึงค่าฐานความถี่ของ RoPE ออกมาอย่างปลอดภัย — ใช้ getattr 
-# เช็กก่อนว่า cfg มีฟิลด์ rope_theta ตรง ๆ ไหม ถ้าไม่มี (None) ค่อยไปหยิบจาก dict
-rope_theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
-
-#แปลงข้อมูล 10 ค่าให้เป็นก้อนไบต์ดิบ (bytes) เรียงติดกันตาม Format
+# 2. เตรียม Header 40 bytes
+rope_theta = float(getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"])
 header = struct.pack(
-    "<4s7i2f", 
+    "<4s7i2f",
     b"QWEN",
     1,
     cfg.hidden_size,
@@ -36,26 +43,18 @@ header = struct.pack(
     cfg.intermediate_size,
     cfg.vocab_size,
     rope_theta,
-    cfg.rms_norm_eps
+    float(cfg.rms_norm_eps),
 )
 assert len(header) == 40
 
-#ฟังก์ชันช่วยเขียน Tensor ลงไฟล์
-#.detach(): ตัด Tensor ออกจากระบบคำนวณ Gradient ของ PyTorch (เราแค่จะเซฟค่า ไม่ได้เทรน)
-#.cpu(): ย้ายข้อมูลมาไว้บน RAM ปกติ (เผื่ออนาคตโมเดลอยู่บน GPU)
-#.float(): บังคับแปลงชนิดตัวเลขให้เป็น float32 (ตัวละ 4 bytes) เสมอ
-#.contiguous(): บังคับให้ข้อมูลเรียงต่อกันเป็นแถวตรง ๆ ใน Memory จริง ๆ (Row-Major) ป้องกันข้อมูลเรียงสลับแกนเวลาส่งไปให้ C++
-#.numpy(): แปลง PyTorch Tensor เป็น NumPy array
-#arr.tofile(f): เทข้อมูล float32 ดิบ ๆ ทั้งก้อนลงไปต่อท้ายไฟล์ f โดยไม่มีกรอบหรือ metadata อะไรมาคั่น
+
 def write_tensor(f, tensor):
     arr = tensor.detach().cpu().float().contiguous().numpy()
     arr.tofile(f)
 
-#ดึง Weight ทั้งหมดมาเรียงเขียนลงไฟล์ Binary
-#ดึง Dictionary ที่เก็บ Weight ทุกก้อนในโมเดลออกมา โดยมี Key เป็นชื่อชั้น และ Value เป็น Tensor
-sd = model.state_dict()
 
-#ลิสต์ชื่อ 12 ก้อนที่ซ้ำกันในทุก Transformer Layer เพื่อไม่ให้ต้องเขียนคำสั่งซ้ำ ๆ และล็อกลำดับการเรียงให้เป๊ะ
+# 3. เขียน Weight ทั้งหมดลงไฟล์ Binary ตามลำดับ
+sd = model.state_dict()
 layer_keys = [
     "input_layernorm.weight",
     "self_attn.q_proj.weight",
@@ -71,8 +70,8 @@ layer_keys = [
     "mlp.down_proj.weight",
 ]
 
-#เปิดไฟล์โหมด Write Binary (wb) และปิดไฟล์ให้อัตโนมัติเมื่อจบย่อหน้า
-with open("weights/tiny_qwen_fp32.bin", "wb") as f:
+os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+with open(args.out, "wb") as f:
     f.write(header)
     write_tensor(f, sd["model.embed_tokens.weight"])
     for i in range(cfg.num_hidden_layers):
@@ -80,11 +79,27 @@ with open("weights/tiny_qwen_fp32.bin", "wb") as f:
             write_tensor(f, sd[f"model.layers.{i}.{key}"])
     write_tensor(f, sd["model.norm.weight"])
 
-file_size = os.path.getsize("weights/tiny_qwen_fp32.bin")
-print(f"Exported! Filesize: {file_size} bytes")
+# 4. ตรวจขนาดไฟล์แบบไดนามิก (ใช้ได้ทั้ง tiny และ Qwen2.5 ตัวจริง)
+H = cfg.hidden_size
+head_dim = H // cfg.num_attention_heads
+kv_dim = cfg.num_key_value_heads * head_dim
+I = cfg.intermediate_size
+V = cfg.vocab_size
+L = cfg.num_hidden_layers
 
-assert file_size == 362792
+per_layer = (
+    H              # input_layernorm
+    + H * H + H    # q_proj weight + bias
+    + kv_dim * H + kv_dim  # k_proj weight + bias
+    + kv_dim * H + kv_dim  # v_proj weight + bias
+    + H * H        # o_proj weight
+    + H            # post_attention_layernorm
+    + 3 * I * H    # gate + up + down
+)
+expected_bytes = 40 + (V * H + L * per_layer + H) * 4
 
-
-
-
+file_size = os.path.getsize(args.out)
+print(f"Exported to {args.out}")
+print(f"Filesize: {file_size:,} bytes ({file_size / (1024**2):.2f} MB)")
+assert file_size == expected_bytes, f"Mismatch! expected {expected_bytes}, got {file_size}"
+print("Size check PASSED!")
